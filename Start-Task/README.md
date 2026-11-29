@@ -276,3 +276,6 @@ Installed modules & libraries:
 - litgpt = 0.5.13
 - pytorch-lightning = 2.6.6
 - torch = 2.15.0
+
+Run the script:
+- `sbatch --gres=gpu:h100:4 train_bench.sh --devices 4 --model Qwen3-4B --seq-len 4096`
