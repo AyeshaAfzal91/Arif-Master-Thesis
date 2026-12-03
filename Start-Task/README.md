@@ -285,3 +285,12 @@ The `run_models_hf.py` script measures energy and thorughput in single-node mult
 ![Energy Measurement - Training](energy_measurement_results/energy_measurements_training.png)
 
 Comment: As can be seen from the figure, using ZeRo-2 (sharding the optimizer steps  and gradients) enabled us to split a model which can not fit into a GPU to more GPUs. (or this also helps to use longer sequence/batch eventhoug the model fits to GPU). Another advantage is token processed per second (throughput) increase while energy per token reduces, overall. 
+
+To generate report:
+- `nsys stats train_bench_seq4096_dev4_nodes2_1525235_h14-07.nsys-rep`
+
+To convert to CSV:
+-`nsys stats --report nvtx_sum,osrt_sum,cuda_api_sum,cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_gpu_mem_size_sum \
+    --format csv --output train_bench_seq4096_dev4_nodes2_1525235_h11-24 \
+    train_bench_seq4096_dev4_nodes2_1525235_h11-24.nsys-rep
+`

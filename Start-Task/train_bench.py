@@ -22,20 +22,22 @@ def main():
     p.add_argument("--warmup", type=int, default=3) # number of warmup steps to run before measuring throughput.
     p.add_argument("--steps", type=int, default=10) # number of training steps that will be measured.
     p.add_argument("--precision", default="bf16-mixed")
-    p.add_argument("--devices", type=int, default=1)  # number of GPUs on this node to use (1 = no FSDP)
-    p.add_argument(  
-        "--sharding-strategy", default="SHARD_GRAD_OP",  
-        choices=["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD", "HYBRID_SHARD"],
+    p.add_argument("--devices", type=int, default=1)  # number of GPUs to use, PER NODE
+    p.add_argument("--num-nodes", type=int, default=1)  # number of nodes (needs srun in the sbatch script)
+    p.add_argument(
+        "--sharding-strategy", default="SHARD_GRAD_OP",
+        choices=["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD", "HYBRID_SHARD", "_HYBRID_SHARD_ZERO2"],
     )
     args = p.parse_args()
+    world_size = args.devices * args.num_nodes  # total GPUs across all nodes
 
-    # FSDP only kicks in with >1 device; single device keeps the old plain setup.
-    if args.devices > 1:
+    # FSDP only kicks in with >1 GPU in total (single node or multi-node); single GPU keeps the old plain setup.
+    if world_size > 1:
         strategy = FSDPStrategy(auto_wrap_policy={Block}, sharding_strategy=args.sharding_strategy)
     else:
         strategy = "auto" #singleDeviceStrategy, no FSDP, no sharding.
 
-    fabric = L.Fabric(devices=args.devices, strategy=strategy, precision=args.precision) #based on the GPU count, python process is spawned.
+    fabric = L.Fabric(devices=args.devices, num_nodes=args.num_nodes, strategy=strategy, precision=args.precision)
     fabric.launch()
     fabric.seed_everything(42) 
     # this seed is important  because in single GPU training, wieghts are initialized randomyl with GPT(config)
@@ -43,8 +45,9 @@ def main():
     # seed_everythin(42) ensures that all ranks initialited with the same weights first.
 
     config = Config.from_name(args.model)  # architecture only(layer number, head count, embed size etc.), no weights are downloaded
-    fabric.print(f"model: {args.model}, precision: {args.precision}, devices: {args.devices}, "
-                 f"sharding: {args.sharding_strategy if args.devices > 1 else 'n/a'}, "
+    fabric.print(f"model: {args.model}, precision: {args.precision}, "
+                 f"devices: {args.devices}, num_nodes: {args.num_nodes} (world_size={world_size}), "
+                 f"sharding: {args.sharding_strategy if world_size > 1 else 'n/a'}, "
                  f"seq_len: {args.seq_len}, micro_batch: {args.micro_batch}")
 
     with fabric.init_module(empty_init=False):  #model params are init in GPU directly. weights are initialited randomly.
@@ -100,11 +103,15 @@ def main():
     thread = threading.Thread(target=sample_power)# this creates a thread which will run the sample_power func.
     thread.start()
 
+    fabric.barrier()  # synchronize all ranks before starting the timer and training steps.
+    torch.cuda.synchronize()
+    e0 = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
     t0 = time.perf_counter()
     for i in range(args.steps): # run the training for the given --steps.
         loss = train_step()# in each step do forward pass, backward pass, weight update and zeroing gradients.
     torch.cuda.synchronize()
     t1 = time.perf_counter()
+    e1 = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
 
 
     stop_flag.set()# signal to stop sample_power thread.
@@ -124,13 +131,23 @@ def main():
     for (t_a, p_a, _), (t_b, p_b, _) in zip(samples, samples[1:]):
         energy_mJ += 0.5 * (p_a + p_b) * (t_b - t_a) * 1000.0
 
+    energy_counter_mJ = float(e1 - e0)    
+
     mean_power_w = sum(p for _, p, _ in samples) / len(samples)
     mean_clock_mhz = sum(c for _, _, c in samples) / len(samples)
 
-    # each rank only measured its own GPU = sum energy/power across ranks to get the whole-node (all GPUs together) totals. 
-    totals = torch.tensor([energy_mJ, mean_power_w], device=fabric.device)
-    totals = fabric.all_reduce(totals, reduce_op="sum")
-    total_energy_mJ, total_power_w = totals.tolist()
+
+    # each rank only measured its own GPU = collect the values of ALL ranks (one entry per GPU), then sum them for the totals.
+    rank_stats = (energy_mJ, energy_counter_mJ, mean_power_w)  # this rank's own GPU measurements
+    if fabric.world_size > 1:
+        per_gpu = [None] * fabric.world_size
+        torch.distributed.all_gather_object(per_gpu, rank_stats)
+    else:
+        per_gpu = [rank_stats]  # single GPU: no process group, nothing to gather
+    total_energy_mJ = sum(g[0] for g in per_gpu)
+    total_counter_mJ = sum(g[1] for g in per_gpu)
+    total_power_w = sum(g[2] for g in per_gpu)
+    rel_diff_pct = 100.0 * (total_energy_mJ - total_counter_mJ) / total_counter_mJ
 
     local_tokens = args.steps * args.micro_batch * args.seq_len # token processed by local rank.
     global_tokens = local_tokens * fabric.world_size  # tokens processed by all GPUs.
@@ -140,12 +157,16 @@ def main():
     fabric.print(f"time per step:    {elapsed / args.steps * 1000:.1f} ms")
     fabric.print(f"throughput(total):{global_tokens / elapsed:,.0f} tokens/s")
     fabric.print(f"peak memory(rank0):{peak_mem_gb:.1f} GB")
-    fabric.print(f"energy(total):    {total_energy_mJ:.1f} mJ")
+    fabric.print(f"energy(sampled):  {total_energy_mJ:.1f} mJ")
+    fabric.print(f"energy(counter):  {total_counter_mJ:.1f} mJ  (diff {rel_diff_pct:+.2f}%)")
     fabric.print(f"energy per step:  {total_energy_mJ / args.steps:.1f} mJ/step")
-    fabric.print(f"energy per tok:   {total_energy_mJ / global_tokens:.2f} mJ/tok")
+    fabric.print(f"energy per tok:   {total_energy_mJ / global_tokens:.2f} mJ/tok (sampled), "
+                 f"{total_counter_mJ / global_tokens:.2f} mJ/tok (counter)")
     fabric.print(f"power(total):     {total_power_w:.1f} W")
     fabric.print(f"mean sm clock:    {mean_clock_mhz:.0f} MHz (rank0)")
     fabric.print(f"power samples:    {len(samples)} (rank0)")
+    for r, g in enumerate(per_gpu):
+        fabric.print(f"  rank {r}: sampled {g[0]:.0f} mJ, counter {g[1]:.0f} mJ, {g[2]:.0f} W")
 
     if fabric.global_rank == 0:  # only one process should write the CSV row
         csv_path = "training_energy_results.csv"
@@ -154,17 +175,23 @@ def main():
             writer = csv.writer(f)
             if not file_exists:
                 writer.writerow([
-                    "model", "devices", "sharding_strategy", "seq_len", "micro_batch", "steps",
+                    "model", "devices", "num_nodes", "world_size", "sharding_strategy", "seq_len", "micro_batch", "steps",
                     "time_per_step_ms", "throughput_tok_s", "peak_mem_GB",
-                    "energy_mJ", "mJ_per_step", "mJ_per_tok",
+                    "energy_sampled_mJ", "energy_counter_mJ", "rel_diff_pct",
+                    "mJ_per_step", "mJ_per_tok_sampled", "mJ_per_tok_counter",
                     "power_w", "mean_clock_mhz", "num_samples",
+                    "energy_sampled_per_gpu_mJ", "energy_counter_per_gpu_mJ",
                 ])
             writer.writerow([
-                args.model, fabric.world_size, (args.sharding_strategy if args.devices > 1 else "n/a"),
+                args.model, args.devices, args.num_nodes, fabric.world_size,
+                (args.sharding_strategy if world_size > 1 else "n/a"),
                 args.seq_len, args.micro_batch, args.steps,
                 f"{elapsed / args.steps * 1000:.1f}", f"{global_tokens / elapsed:.2f}", f"{peak_mem_gb:.1f}",
-                f"{total_energy_mJ:.1f}", f"{total_energy_mJ / args.steps:.1f}", f"{total_energy_mJ / global_tokens:.2f}",
+                f"{total_energy_mJ:.1f}", f"{total_counter_mJ:.1f}", f"{rel_diff_pct:.2f}",
+                f"{total_energy_mJ / args.steps:.1f}", f"{total_energy_mJ / global_tokens:.2f}", f"{total_counter_mJ / global_tokens:.2f}",
                 f"{total_power_w:.1f}", f"{mean_clock_mhz:.0f}", len(samples),
+                ";".join(f"{g[0]:.0f}" for g in per_gpu),   # per-GPU sampled energy, rank 0 first
+                ";".join(f"{g[1]:.0f}" for g in per_gpu),   # per-GPU counter energy, rank 0 first
             ])
 
 

@@ -1,5 +1,7 @@
 #!/bin/bash
-#SBATCH --time=00:05:00
+#SBATCH --time=00:10:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:h100:1
 #SBATCH --partition=h100
 #SBATCH --mail-type=END
@@ -11,22 +13,39 @@ module purge
 module load python/3.12-conda
 source $HOME/venv_litgpt/bin/activate
 module load cuda/13.0.2
+export NCCL_DEBUG=INFO
 
 cd ~/Arif-Master-Thesis/Start-Task
 mkdir -p nsys_csv_output
 
-# pull --seq-len / --devices out of the forwarded args so the report file name shows the config
+# pull the arguements, so we can use it for report file naming.
 args=("$@")
 SEQ_LEN="NA"
 DEVICES="NA"
+NUM_NODES="NA"
 for ((i=0; i<${#args[@]}; i++)); do
     case "${args[$i]}" in
         --seq-len) SEQ_LEN="${args[$((i+1))]}" ;;
         --devices) DEVICES="${args[$((i+1))]}" ;;
+        --num-nodes) NUM_NODES="${args[$((i+1))]}" ;;
     esac
 done
-TAG="seq${SEQ_LEN}_dev${DEVICES}_${SLURM_JOB_ID}"
 
-nsys profile -o "nsys_csv_output/train_bench_${TAG}" \
-    --trace=cuda,nvtx,osrt,cudnn,cublas --trace-fork-before-exec=true \
-    python train_bench.py "$@"
+# create a unique tag for the run to use it in the report file name. 
+TAG="seq${SEQ_LEN}_dev${DEVICES}_nodes${NUM_NODES}_${SLURM_JOB_ID}"
+export TAG
+
+
+# srun copies the function to each node and runs (process). however, only the first local rank on each node is wrapped with nsys.
+run_task() {
+    if [ "$SLURM_LOCALID" = "0" ]; then
+        nsys profile -o "nsys_csv_output/train_bench_${TAG}_$(hostname)" \
+            --trace=cuda,nvtx,osrt,cudnn,cublas --trace-fork-before-exec=true \
+            python train_bench.py "$@"
+    else
+        python train_bench.py "$@"
+    fi
+}
+export -f run_task
+
+srun bash -c 'run_task "$@"' -- "$@"
