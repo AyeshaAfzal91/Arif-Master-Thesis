@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import lightning as L
 import pynvml
 from lightning.fabric.strategies import FSDPStrategy
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import apply_activation_checkpointing
 
 from litgpt.config import Config
 from litgpt.model import GPT, Block
@@ -28,18 +29,23 @@ def main():
         "--sharding-strategy", default="SHARD_GRAD_OP",
         choices=["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD", "HYBRID_SHARD", "_HYBRID_SHARD_ZERO2"],
     )
+    p.add_argument("--grad-ckpt", action="store_true")  # gradient checkpointing: recompute each Block's activations in backward
     args = p.parse_args()
     world_size = args.devices * args.num_nodes  # total GPUs across all nodes
 
     # FSDP only kicks in with >1 GPU in total (single node or multi-node); single GPU keeps the old plain setup.
     if world_size > 1:
-        strategy = FSDPStrategy(auto_wrap_policy={Block}, sharding_strategy=args.sharding_strategy)
+        strategy = FSDPStrategy(
+            auto_wrap_policy={Block},
+            activation_checkpointing_policy={Block} if args.grad_ckpt else None,  # FSDP wraps every Block with checkpointing
+            sharding_strategy=args.sharding_strategy,
+        )
     else:
         strategy = "auto" #singleDeviceStrategy, no FSDP, no sharding.
 
     fabric = L.Fabric(devices=args.devices, num_nodes=args.num_nodes, strategy=strategy, precision=args.precision)
     fabric.launch()
-    fabric.seed_everything(42) 
+    fabric.seed_everything(42)
     # this seed is important  because in single GPU training, wieghts are initialized randomyl with GPT(config)
     # however, in multi-GPU training, each process calls GPT(config) and initializes weights randomly.
     # seed_everythin(42) ensures that all ranks initialited with the same weights first.
@@ -48,17 +54,21 @@ def main():
     fabric.print(f"model: {args.model}, precision: {args.precision}, "
                  f"devices: {args.devices}, num_nodes: {args.num_nodes} (world_size={world_size}), "
                  f"sharding: {args.sharding_strategy if world_size > 1 else 'n/a'}, "
-                 f"seq_len: {args.seq_len}, micro_batch: {args.micro_batch}")
+                 f"seq_len: {args.seq_len}, micro_batch: {args.micro_batch}, grad_ckpt: {args.grad_ckpt}")
 
     with fabric.init_module(empty_init=False):  #model params are init in GPU directly. weights are initialited randomly.
         model = GPT(config) # build a model with the given config (weights are initialized randomly).
     model.max_seq_length = args.seq_len # set max sequence length that model can handle.
 
+    # single GPU has no FSDP, so wrap every Block with pytorchs activation checkpointing,
+    if args.grad_ckpt and world_size == 1:
+        apply_activation_checkpointing(model, check_fn=lambda m: isinstance(m, Block))
+
     n_params = sum(p.numel() for p in model.parameters())
     fabric.print(f"parameters: {n_params / 1e9:.3f} B") # print the total param number for verification.
 
     model = fabric.setup_module(model)  # wrap/shard the model with the chosen strategy first.
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.1, fused=True)  
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.1, fused=True)
     optimizer = fabric.setup_optimizers(optimizer)
     model.train() # model is set to training mode.
 
@@ -80,14 +90,14 @@ def main():
 
     for _ in range(args.warmup):
         train_step()
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
+    torch.cuda.synchronize() # wait to finish warmup.
+    torch.cuda.reset_peak_memory_stats() # reset the peak memory counter for the next training steps.
 
     # --- energy measurement setup via nvml ---
     # each rank samples its OWN assigned GPU (local_rank matches the physical GPU index
 
     pynvml.nvmlInit()
-    handle = pynvml.nvmlDeviceGetHandleByIndex(fabric.local_rank)
+    handle = pynvml.nvmlDeviceGetHandleByIndex(fabric.local_rank) #turns a handle for each GPU. in future readings, which GPU ... answer will be here.
 
     samples = []  # (timestamp, power_w, sm_clock_mhz)
     stop_flag = threading.Event()
@@ -131,7 +141,7 @@ def main():
     for (t_a, p_a, _), (t_b, p_b, _) in zip(samples, samples[1:]):
         energy_mJ += 0.5 * (p_a + p_b) * (t_b - t_a) * 1000.0
 
-    energy_counter_mJ = float(e1 - e0)    
+    energy_counter_mJ = float(e1 - e0)
 
     mean_power_w = sum(p for _, p, _ in samples) / len(samples)
     mean_clock_mhz = sum(c for _, _, c in samples) / len(samples)
@@ -140,10 +150,12 @@ def main():
     # each rank only measured its own GPU = collect the values of ALL ranks (one entry per GPU), then sum them for the totals.
     rank_stats = (energy_mJ, energy_counter_mJ, mean_power_w)  # this rank's own GPU measurements
     if fabric.world_size > 1:
-        per_gpu = [None] * fabric.world_size
-        torch.distributed.all_gather_object(per_gpu, rank_stats)
+        per_gpu = [None] * fabric.world_size #create a None list to hold the measurements from all ranks.
+        torch.distributed.all_gather_object(per_gpu, rank_stats) # each rank sends its rank_stats to all other ranks, and they are collected in per_gpu list.
     else:
         per_gpu = [rank_stats]  # single GPU: no process group, nothing to gather
+
+    # sum all the energy and power measurements across all GPUs.
     total_energy_mJ = sum(g[0] for g in per_gpu)
     total_counter_mJ = sum(g[1] for g in per_gpu)
     total_power_w = sum(g[2] for g in per_gpu)
@@ -175,7 +187,8 @@ def main():
             writer = csv.writer(f)
             if not file_exists:
                 writer.writerow([
-                    "model", "devices", "num_nodes", "world_size", "sharding_strategy", "seq_len", "micro_batch", "steps",
+                    "model", "devices", "num_nodes", "world_size", "sharding_strategy", "grad_ckpt",
+                    "seq_len", "micro_batch", "steps",
                     "time_per_step_ms", "throughput_tok_s", "peak_mem_GB",
                     "energy_sampled_mJ", "energy_counter_mJ", "rel_diff_pct",
                     "mJ_per_step", "mJ_per_tok_sampled", "mJ_per_tok_counter",
@@ -184,7 +197,7 @@ def main():
                 ])
             writer.writerow([
                 args.model, args.devices, args.num_nodes, fabric.world_size,
-                (args.sharding_strategy if world_size > 1 else "n/a"),
+                (args.sharding_strategy if world_size > 1 else "n/a"), int(args.grad_ckpt),
                 args.seq_len, args.micro_batch, args.steps,
                 f"{elapsed / args.steps * 1000:.1f}", f"{global_tokens / elapsed:.2f}", f"{peak_mem_gb:.1f}",
                 f"{total_energy_mJ:.1f}", f"{total_counter_mJ:.1f}", f"{rel_diff_pct:.2f}",
