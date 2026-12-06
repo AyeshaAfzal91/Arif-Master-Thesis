@@ -37,13 +37,17 @@ export TAG
 
 
 # srun copies the function to each node and runs (process). however, only the first local rank on each node is wrapped with nsys.
+# -c cudaProfilerApi + --capture-range-end=stop: nsys only records between the
+# torch.cuda.profiler.start()/stop() calls train_bench.py makes when given
+# --nsys-capture, so warmup / the one-time torch.compile stall never enters the trace.
 run_task() {
     if [ "$SLURM_LOCALID" = "0" ]; then
         nsys profile -o "nsys_csv_output/train_bench_${TAG}_$(hostname)" \
             --trace=cuda,nvtx,osrt,cudnn,cublas --trace-fork-before-exec=true \
-            python train_bench.py "$@"
+            -c cudaProfilerApi --capture-range-end=stop \
+            python train_bench.py "$@" --nsys-capture
     else
-        python train_bench.py "$@"
+        python train_bench.py "$@" --nsys-capture
     fi
 }
 export -f run_task

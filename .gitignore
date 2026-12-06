@@ -6,4 +6,6 @@ Start-Task/__pycache__/
 Start-Task/old_results/csv_out_vllm/llama_decode_s1024_bs1_raw.csv
 *.csv
 Start-Task/nsys_csv_output/
+Start-Task/old_errors/
+Start-Task/old_logs/
 

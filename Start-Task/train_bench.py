@@ -20,7 +20,7 @@ def main():
     p.add_argument("--model", default="Qwen3-4B")   # a LitGPT config name, e.g. Qwen3-0.6B, Qwen3-4B
     p.add_argument("--seq-len", type=int, default=2048) # sequence lengh for each training step.
     p.add_argument("--micro-batch", type=int, default=1) # batch size for each training step. this determines how many tokens will be processed per gpu.
-    p.add_argument("--warmup", type=int, default=3) # number of warmup steps to run before measuring throughput.
+    p.add_argument("--warmup", type=int, default=5) # number of warmup steps to run before measuring throughput.
     p.add_argument("--steps", type=int, default=10) # number of training steps that will be measured.
     p.add_argument("--precision", default="bf16-mixed")
     p.add_argument("--devices", type=int, default=1)  # number of GPUs to use, PER NODE
@@ -30,6 +30,9 @@ def main():
         choices=["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD", "HYBRID_SHARD", "_HYBRID_SHARD_ZERO2"],
     )
     p.add_argument("--grad-ckpt", action="store_true")  # gradient checkpointing: recompute each Block's activations in backward
+    p.add_argument("--compile", action="store_true")  # torch.compile: fuse small kernels
+    p.add_argument("--nsys-capture", action="store_true")  # bracket ONLY the measured loop with cudaProfilerStart/Stop,
+    # so an nsys run launched with -c cudaProfilerApi skips warmup/compile entirely.
     args = p.parse_args()
     world_size = args.devices * args.num_nodes  # total GPUs across all nodes
 
@@ -54,15 +57,19 @@ def main():
     fabric.print(f"model: {args.model}, precision: {args.precision}, "
                  f"devices: {args.devices}, num_nodes: {args.num_nodes} (world_size={world_size}), "
                  f"sharding: {args.sharding_strategy if world_size > 1 else 'n/a'}, "
-                 f"seq_len: {args.seq_len}, micro_batch: {args.micro_batch}, grad_ckpt: {args.grad_ckpt}")
+                 f"seq_len: {args.seq_len}, micro_batch: {args.micro_batch}, grad_ckpt: {args.grad_ckpt}, compile: {args.compile}")
 
     with fabric.init_module(empty_init=False):  #model params are init in GPU directly. weights are initialited randomly.
         model = GPT(config) # build a model with the given config (weights are initialized randomly).
     model.max_seq_length = args.seq_len # set max sequence length that model can handle.
 
-    # single GPU has no FSDP, so wrap every Block with pytorchs activation checkpointing,
+    # single GPU has no FSDP, so wrap every Block with checkpointing by hand (must happen BEFORE setup_module).
     if args.grad_ckpt and world_size == 1:
         apply_activation_checkpointing(model, check_fn=lambda m: isinstance(m, Block))
+
+    # Checkpoint wrappers above are compiled together with the model.
+    if args.compile:
+        model = torch.compile(model)
 
     n_params = sum(p.numel() for p in model.parameters())
     fabric.print(f"parameters: {n_params / 1e9:.3f} B") # print the total param number for verification.
@@ -115,6 +122,8 @@ def main():
 
     fabric.barrier()  # synchronize all ranks before starting the timer and training steps.
     torch.cuda.synchronize()
+    if args.nsys_capture:
+        torch.cuda.profiler.start()  # nsys (launched with -c cudaProfilerApi) starts recording HERE, not before.
     e0 = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
     t0 = time.perf_counter()
     for i in range(args.steps): # run the training for the given --steps.
@@ -122,6 +131,8 @@ def main():
     torch.cuda.synchronize()
     t1 = time.perf_counter()
     e1 = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+    if args.nsys_capture:
+        torch.cuda.profiler.stop()  # nsys stops recording HERE; warmup/compile-stall never entered the trace.
 
 
     stop_flag.set()# signal to stop sample_power thread.
@@ -187,7 +198,7 @@ def main():
             writer = csv.writer(f)
             if not file_exists:
                 writer.writerow([
-                    "model", "devices", "num_nodes", "world_size", "sharding_strategy", "grad_ckpt",
+                    "model", "devices", "num_nodes", "world_size", "sharding_strategy", "grad_ckpt", "compile",
                     "seq_len", "micro_batch", "steps",
                     "time_per_step_ms", "throughput_tok_s", "peak_mem_GB",
                     "energy_sampled_mJ", "energy_counter_mJ", "rel_diff_pct",
@@ -197,7 +208,7 @@ def main():
                 ])
             writer.writerow([
                 args.model, args.devices, args.num_nodes, fabric.world_size,
-                (args.sharding_strategy if world_size > 1 else "n/a"), int(args.grad_ckpt),
+                (args.sharding_strategy if world_size > 1 else "n/a"), int(args.grad_ckpt), int(args.compile),
                 args.seq_len, args.micro_batch, args.steps,
                 f"{elapsed / args.steps * 1000:.1f}", f"{global_tokens / elapsed:.2f}", f"{peak_mem_gb:.1f}",
                 f"{total_energy_mJ:.1f}", f"{total_counter_mJ:.1f}", f"{rel_diff_pct:.2f}",
