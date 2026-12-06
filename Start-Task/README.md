@@ -35,5 +35,13 @@ To convert to CSV:
     train_bench_seq4096_dev4_nodes2_1525235_h11-24.nsys-rep 
 `
 
+![Energy Measurement - Training4096](energy_measurement_results/4096_analysis.png)
+
+In length size 4096, 1GPU is not enough to fit the model. When the GPU count is doubled + with zero-2, we can fit the model to 2 GPUs. If the full node is used (4 GPUs), it is observed that througput incereases an peak memory per GPU is reduced as expected. Energy per token increases sligthly. On the other hand when gradient checkpoint is activated, peak memory is reduced as expected. However, time spent per step increases and this causes higher energy per token consumption and less througput. With adding torch.compile option, kernels are fused therefore, time spent per step reduced. Consequently, througout increases, energy per token decreases. It's also observed that while using single GPU, with gradient checkpointing and compile knob, it became possible to fit the model to single GPU since these knobs reduces memory consumption. Additionally. scaling to multiple nodes also allows to increase througput generally. It should be noted that using all knobs together helps us to achieve higher througput and lower energy per token, and memory consumption. However, when only zero-2 and gradient checkpoint is activated, its observed that time spent per step increases, and subsequently energy per token too.
+
+![Energy Measurement - Training8192](energy_measurement_results/8192_analysis.png)
+In sequence length 8192, it is not even possible to fit the model with zero-2 to 8 GPUs. With gradient checkpointing and also torch.compile, it is possible to fit the model to GPUs.
+
 To generate time vs. kernel graph:
 - `python plot_kernel_breakdown.py nsys_csv_output/8GPU_Zero-2_4096`
+
