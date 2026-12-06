@@ -45,3 +45,17 @@ In sequence length 8192, it is not even possible to fit the model with zero-2 to
 To generate time vs. kernel graph:
 - `python plot_kernel_breakdown.py nsys_csv_output/8GPU_Zero-2_4096`
 
+No Knob:
+![Energy Measurement - withoutknob](energy_measurement_results/kernel_summary_none.png)
+
+ZeRo-2:
+![Energy Measurement - ZeRo-2](energy_measurement_results/kernel_summary_zero2.png)
+
+ZeRo-2+GC:
+![Energy Measurement - ZeRo-2_GC](energy_measurement_results/kernel_summary_zero2+gc.png)
+
+ZeRo-2+GC+Compile:
+![Energy Measurement - ZeRo-2_GC_Compile](energy_measurement_results/kernel_summary_zero2+gc+compile.png)
+
+Communication Time:
+![Energy Measurement - Communication Time](energy_measurement_results/Communication_time_different_knobs.png)
