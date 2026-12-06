@@ -207,7 +207,7 @@ sbatch --job-name="energy_gdn" --output="logs/energy_gdn_%j.log" --error="errors
 
 ### Results on energy measurement
 
-![Energy Measurement - Table 1](Start-Task/energy_measurement_results/Table1.png)
+![Energy Measurement - Table 1](/Start-Task/energy_measurement_results/Table1.png)
 
 ---
 
