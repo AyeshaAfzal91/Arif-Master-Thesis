@@ -59,3 +59,6 @@ ZeRo-2+GC+Compile:
 
 Communication Time:
 ![Energy Measurement - Communication Time](energy_measurement_results/Communication_time_different_knobs.png)
+
+Energy per Token:
+![Energy Measurement - Energy per token](energy_measurement_results/Energy_heatmap.png)
