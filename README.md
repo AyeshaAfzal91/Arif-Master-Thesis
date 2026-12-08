@@ -81,6 +81,11 @@ Converting the GQA-ctrl with transMLA: https://github.com/MuLabPKU/TransArch/tre
   - Look into knobs: like PyTorch compile, Attention implementation (FA2, FA3 for H100/H200, FA4 etc.)
   - Update scripts according for single to multiple GPUs: how many nodes and check pointings (LitGPT let you find these recipes)-- look t total budget for single GPU and see how to go to 2 GPUs (will it be beneficial; which GPU is better for this choice like may be Grace Hopper); go deeper that how much time spent in one GPU for compute and how much time spend waiting for other GPU (for ZeRO, there is very interesting trade-off).
   - Come with results without reservation
+  - Run the model with higher batch sizes, see what is the maximum length/sequence that fills the GPU efficiently.
+  - For cudafree/cudamalloc, check the nsight timeline.
+  - Flame graph visualization could be done for memory.
+  - Give more quantative results(e.g. increase/decrease 2x)
+  - Try with H200 too, (or A100/TestCluster GPUs if H200 is not available)
 - After these results, Initial presentation: In Dec/Jan
 
 ## Part 2: Results Integration to Wattlytics
