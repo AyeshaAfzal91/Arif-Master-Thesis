@@ -83,6 +83,7 @@ Converting the GQA-ctrl with transMLA: https://github.com/MuLabPKU/TransArch/tre
   - Come with results without reservation
   - Run the model with higher batch sizes, see what is the maximum length/sequence that fills the GPU efficiently.
   - For cudafree/cudamalloc, check the nsight timeline.
+  - Look in detail to 'others' kernel.
   - Flame graph visualization could be done for memory.
   - Give more quantative results(e.g. increase/decrease 2x)
   - Try with H200 too, (or A100/TestCluster GPUs if H200 is not available)
