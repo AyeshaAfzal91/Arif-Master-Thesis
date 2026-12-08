@@ -86,6 +86,7 @@ Converting the GQA-ctrl with transMLA: https://github.com/MuLabPKU/TransArch/tre
   - Flame graph visualization could be done for memory.
   - Give more quantative results(e.g. increase/decrease 2x)
   - Try with H200 too, (or A100/TestCluster GPUs if H200 is not available)
+  - Look at ZeRo-3
 - After these results, Initial presentation: In Dec/Jan
 
 ## Part 2: Results Integration to Wattlytics
