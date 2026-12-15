@@ -14,6 +14,38 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import apply_ac
 from litgpt.config import Config
 from litgpt.model import GPT, Block
 
+import contextlib
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+
+_ATTN_BACKENDS = {
+    "auto": None,
+    "cudnn": SDPBackend.CUDNN_ATTENTION,
+    "flash": SDPBackend.FLASH_ATTENTION,
+    "efficient": SDPBackend.EFFICIENT_ATTENTION,
+    "math": SDPBackend.MATH,
+}
+
+def select_ckpt_indices(n_layer: int, ratio: float) -> set[int]:
+    """Pick `round(ratio * n_layer)` block indices, evenly spaced across the model."""
+    if ratio <= 0:
+        return set()
+    if ratio >= 1:
+        return set(range(n_layer))
+    n_ckpt = max(1, round(ratio * n_layer))
+    step = n_layer / n_ckpt
+    return {round(i * step) for i in range(n_ckpt)}
+
+def make_ckpt_policy(selected_indices: set[int]):
+    """Create a policy function for activation checkpointing."""
+    def policy(module, recurse, nonwrapped_numel):
+        if recurse:
+            return True  
+        return isinstance(module, Block) and module.attn.block_idx in selected_indices
+    return policy
+
+
+
 
 def main():
     p = argparse.ArgumentParser()
@@ -29,18 +61,32 @@ def main():
         "--sharding-strategy", default="SHARD_GRAD_OP",
         choices=["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD", "HYBRID_SHARD", "_HYBRID_SHARD_ZERO2"],
     )
-    p.add_argument("--grad-ckpt", action="store_true")  # gradient checkpointing: recompute each Block's activations in backward
+    p.add_argument("--grad-ckpt", action="store_true")
+    p.add_argument("--grad-ckpt-ratio", type=float, default=1.0)  # fraction of Blocks to checkpoint (only used when --grad-ckpt is set)
+
     p.add_argument("--compile", action="store_true")  # torch.compile: fuse small kernels
+    p.add_argument("--attn-backend", choices=list(_ATTN_BACKENDS.keys()), default="auto") # force a specific SDPA backend.
     p.add_argument("--nsys-capture", action="store_true")  # bracket ONLY the measured loop with cudaProfilerStart/Stop,
     # so an nsys run launched with -c cudaProfilerApi skips warmup/compile entirely.
+    p.add_argument("--profile-memory", action="store_true")  # export a torch.profiler memory timeline for one step (rank0 only)
     args = p.parse_args()
     world_size = args.devices * args.num_nodes  # total GPUs across all nodes
+
+    config = Config.from_name(args.model)  # architecture only (layer number, head count, embed size etc.), no weights are downloaded
+
+    # backend is choosen, each `with` needs a fresh sdpa_kernel() since it's a one-shot generator context manager.
+    backend = _ATTN_BACKENDS[args.attn_backend]
+    def attn_ctx():
+        return sdpa_kernel(backend) if backend is not None else contextlib.nullcontext()
+
+    # which Block indices get checkpointed; evenly spaced across the model, empty if --grad-ckpt is off
+    ckpt_indices = select_ckpt_indices(config.n_layer, args.grad_ckpt_ratio) if args.grad_ckpt else set()
 
     # FSDP only kicks in with >1 GPU in total (single node or multi-node); single GPU keeps the old plain setup.
     if world_size > 1:
         strategy = FSDPStrategy(
             auto_wrap_policy={Block},
-            activation_checkpointing_policy={Block} if args.grad_ckpt else None,  # FSDP wraps every Block with checkpointing
+            activation_checkpointing_policy=make_ckpt_policy(ckpt_indices) if args.grad_ckpt else None,
             sharding_strategy=args.sharding_strategy,
         )
     else:
@@ -53,19 +99,22 @@ def main():
     # however, in multi-GPU training, each process calls GPT(config) and initializes weights randomly.
     # seed_everythin(42) ensures that all ranks initialited with the same weights first.
 
-    config = Config.from_name(args.model)  # architecture only(layer number, head count, embed size etc.), no weights are downloaded
     fabric.print(f"model: {args.model}, precision: {args.precision}, "
                  f"devices: {args.devices}, num_nodes: {args.num_nodes} (world_size={world_size}), "
                  f"sharding: {args.sharding_strategy if world_size > 1 else 'n/a'}, "
-                 f"seq_len: {args.seq_len}, micro_batch: {args.micro_batch}, grad_ckpt: {args.grad_ckpt}, compile: {args.compile}")
+                 f"seq_len: {args.seq_len}, micro_batch: {args.micro_batch}, "
+                 f"n_layer: {config.n_layer}, grad_ckpt: {args.grad_ckpt} "
+                 f"(ratio={args.grad_ckpt_ratio}, n_ckpt_blocks={len(ckpt_indices)}), "
+                 f"compile: {args.compile}, attn_backend: {args.attn_backend}, "
+                 f"profile_memory: {args.profile_memory}")
 
     with fabric.init_module(empty_init=False):  #model params are init in GPU directly. weights are initialited randomly.
         model = GPT(config) # build a model with the given config (weights are initialized randomly).
     model.max_seq_length = args.seq_len # set max sequence length that model can handle.
 
-    # single GPU has no FSDP, so wrap every Block with checkpointing by hand (must happen BEFORE setup_module).
+    # single GPU has no FSDP, so wrap the selected Blocks with checkpointing by hand (must happen BEFORE setup_module).
     if args.grad_ckpt and world_size == 1:
-        apply_activation_checkpointing(model, check_fn=lambda m: isinstance(m, Block))
+        apply_activation_checkpointing(model, check_fn=lambda m: isinstance(m, Block) and m.attn.block_idx in ckpt_indices)
 
     # Checkpoint wrappers above are compiled together with the model.
     if args.compile:
@@ -95,10 +144,32 @@ def main():
         optimizer.zero_grad(set_to_none=True)                            # down zero gradients for next step
         return loss
 
-    for _ in range(args.warmup):
-        train_step()
-    torch.cuda.synchronize() # wait to finish warmup.
-    torch.cuda.reset_peak_memory_stats() # reset the peak memory counter for the next training steps.
+    with attn_ctx():
+        for _ in range(args.warmup):
+            train_step()
+        torch.cuda.synchronize() # wait to finish warmup.
+        torch.cuda.reset_peak_memory_stats() # reset the peak memory counter for the next training steps.
+
+    if args.profile_memory:
+        # isolated, extra steps: profiler overhead would otherwise skew the energy/throughput measurements below.
+        # 3 steps so the exported timeline shows the per-step wave pattern repeating, not a one-off.
+        with attn_ctx():
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA],
+                profile_memory=True,
+                record_shapes=True,
+                with_stack=True,  # export_memory_timeline needs call-stack info to attribute memory to code locations
+            ) as prof:
+                for _ in range(3):
+                    train_step()
+        if fabric.global_rank == 0:
+            os.makedirs("html", exist_ok=True)
+            job_id = os.environ.get("SLURM_JOB_ID", "local")
+            html_path = f"html/memory_timeline_{job_id}.html"
+            prof.export_memory_timeline(html_path, device=str(fabric.device))
+            fabric.print(f"memory timeline exported to {html_path}")
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()  # don't let this profiled step pollute peak_mem_gb below
 
     # --- energy measurement setup via nvml ---
     # each rank samples its OWN assigned GPU (local_rank matches the physical GPU index
@@ -122,17 +193,18 @@ def main():
 
     fabric.barrier()  # synchronize all ranks before starting the timer and training steps.
     torch.cuda.synchronize()
-    if args.nsys_capture:
-        torch.cuda.profiler.start()  # nsys (launched with -c cudaProfilerApi) starts recording HERE, not before.
-    e0 = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
-    t0 = time.perf_counter()
-    for i in range(args.steps): # run the training for the given --steps.
-        loss = train_step()# in each step do forward pass, backward pass, weight update and zeroing gradients.
-    torch.cuda.synchronize()
-    t1 = time.perf_counter()
-    e1 = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
-    if args.nsys_capture:
-        torch.cuda.profiler.stop()  # nsys stops recording HERE; warmup/compile-stall never entered the trace.
+    with attn_ctx():
+        if args.nsys_capture:
+            torch.cuda.profiler.start()  # nsys (launched with -c cudaProfilerApi) starts recording HERE, not before.
+        e0 = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+        t0 = time.perf_counter()
+        for i in range(args.steps): # run the training for the given --steps.
+            loss = train_step()# in each step do forward pass, backward pass, weight update and zeroing gradients.
+        torch.cuda.synchronize()
+        t1 = time.perf_counter()
+        e1 = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+        if args.nsys_capture:
+            torch.cuda.profiler.stop()  # nsys stops recording HERE; warmup/compile-stall never entered the trace.
 
 
     stop_flag.set()# signal to stop sample_power thread.
@@ -158,8 +230,10 @@ def main():
     mean_clock_mhz = sum(c for _, _, c in samples) / len(samples)
 
 
+    peak_mem_gb = torch.cuda.max_memory_allocated() / 1e9  # peak memory used by THIS rank's GPU, in GB.
+
     # each rank only measured its own GPU = collect the values of ALL ranks (one entry per GPU), then sum them for the totals.
-    rank_stats = (energy_mJ, energy_counter_mJ, mean_power_w)  # this rank's own GPU measurements
+    rank_stats = (energy_mJ, energy_counter_mJ, mean_power_w, peak_mem_gb)  # this rank's own GPU measurements
     if fabric.world_size > 1:
         per_gpu = [None] * fabric.world_size #create a None list to hold the measurements from all ranks.
         torch.distributed.all_gather_object(per_gpu, rank_stats) # each rank sends its rank_stats to all other ranks, and they are collected in per_gpu list.
@@ -174,12 +248,11 @@ def main():
 
     local_tokens = args.steps * args.micro_batch * args.seq_len # token processed by local rank.
     global_tokens = local_tokens * fabric.world_size  # tokens processed by all GPUs.
-    peak_mem_gb = torch.cuda.max_memory_allocated() / 1e9  # peak memory used by a rank in GB.
 
     fabric.print(f"last loss:        {loss.item():.3f}")
     fabric.print(f"time per step:    {elapsed / args.steps * 1000:.1f} ms")
     fabric.print(f"throughput(total):{global_tokens / elapsed:,.0f} tokens/s")
-    fabric.print(f"peak memory(rank0):{peak_mem_gb:.1f} GB")
+    fabric.print(f"peak memory(max across ranks):{max(g[3] for g in per_gpu):.1f} GB")
     fabric.print(f"energy(sampled):  {total_energy_mJ:.1f} mJ")
     fabric.print(f"energy(counter):  {total_counter_mJ:.1f} mJ  (diff {rel_diff_pct:+.2f}%)")
     fabric.print(f"energy per step:  {total_energy_mJ / args.steps:.1f} mJ/step")
@@ -189,7 +262,7 @@ def main():
     fabric.print(f"mean sm clock:    {mean_clock_mhz:.0f} MHz (rank0)")
     fabric.print(f"power samples:    {len(samples)} (rank0)")
     for r, g in enumerate(per_gpu):
-        fabric.print(f"  rank {r}: sampled {g[0]:.0f} mJ, counter {g[1]:.0f} mJ, {g[2]:.0f} W")
+        fabric.print(f"  rank {r}: sampled {g[0]:.0f} mJ, counter {g[1]:.0f} mJ, {g[2]:.0f} W, peak_mem {g[3]:.1f} GB")
 
     if fabric.global_rank == 0:  # only one process should write the CSV row
         csv_path = "training_energy_results.csv"
